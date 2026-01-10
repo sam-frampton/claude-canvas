@@ -177,6 +177,230 @@ User: "Find me a meeting time with Alice next week"
 
 Handling multiple or ambiguous intents is the hardest part of this architecture.
 
+### Two Levels of Intent
+
+**Level 1: Goal Intents** — What the user wants to accomplish
+```
+plan | analyze | transact | create | review | communicate
+```
+
+**Level 2: Component Intents** — Which UI to render
+```
+calendar | chart | document | form | table | map
+```
+
+Goal intents are **stable across products**. Component intents are **specific to your UI library**.
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     Goal Intent Layer                       │
+│  plan | analyze | transact | create | review | communicate  │
+└─────────────────────────────────────────────────────────────┘
+                              │
+                              ▼ Maps to
+┌─────────────────────────────────────────────────────────────┐
+│                  Component Intent Layer                     │
+│  calendar | chart | document | form | table | map           │
+└─────────────────────────────────────────────────────────────┘
+                              │
+                              ▼ Renders
+┌─────────────────────────────────────────────────────────────┐
+│                    UI Components                            │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Goal Intent Taxonomy
+
+| Goal | Description | Typical Components | Example |
+|------|-------------|-------------------|---------|
+| **plan** | Schedule, organize, sequence | calendar, timeline, workflow | "Plan my week" |
+| **analyze** | Understand data, find insights | chart, table, dashboard | "Analyze sales trends" |
+| **transact** | Complete an action, purchase | form, confirmation, receipt | "Book this flight" |
+| **create** | Produce new content | document, editor, canvas | "Draft an email" |
+| **review** | Evaluate, compare options | table, diff, comparison | "Compare these plans" |
+| **communicate** | Send, share, notify | document, preview, contacts | "Send meeting invite" |
+
+### Goal → Component Mapping
+
+```typescript
+interface GoalMapping {
+  goal: GoalIntent;
+  primaryComponent: ComponentIntent;
+  supportingComponents: ComponentIntent[];
+  workflow?: WorkflowStep[];
+}
+
+const GOAL_MAPPINGS: Record<GoalIntent, GoalMapping> = {
+  plan: {
+    goal: "plan",
+    primaryComponent: "calendar",
+    supportingComponents: ["timeline", "checklist"],
+    workflow: [
+      { step: "gather-constraints", component: "form" },
+      { step: "show-options", component: "calendar" },
+      { step: "confirm", component: "summary" }
+    ]
+  },
+
+  analyze: {
+    goal: "analyze",
+    primaryComponent: "chart",
+    supportingComponents: ["table", "filters"],
+    workflow: [
+      { step: "select-data", component: "table" },
+      { step: "visualize", component: "chart" },
+      { step: "insights", component: "document" }
+    ]
+  },
+
+  transact: {
+    goal: "transact",
+    primaryComponent: "form",
+    supportingComponents: ["summary", "confirmation"],
+    workflow: [
+      { step: "select", component: "table" },
+      { step: "configure", component: "form" },
+      { step: "review", component: "summary" },
+      { step: "confirm", component: "confirmation" }
+    ]
+  },
+
+  create: {
+    goal: "create",
+    primaryComponent: "document",
+    supportingComponents: ["toolbar", "preview"],
+  },
+
+  review: {
+    goal: "review",
+    primaryComponent: "comparison",
+    supportingComponents: ["table", "diff"],
+  },
+
+  communicate: {
+    goal: "communicate",
+    primaryComponent: "document",
+    supportingComponents: ["contacts", "preview"],
+    workflow: [
+      { step: "compose", component: "document" },
+      { step: "preview", component: "preview" },
+      { step: "send", component: "confirmation" }
+    ]
+  }
+};
+```
+
+### Why Goal Intents Are Better
+
+| Aspect | Component Intents | Goal Intents |
+|--------|------------------|--------------|
+| **Stability** | Coupled to UI | Stable across products |
+| **Reusability** | Per-product | Cross-product patterns |
+| **User mental model** | "Show me a chart" | "Help me understand sales" |
+| **Flexibility** | Rigid 1:1 mapping | Can adapt components per context |
+| **Multi-step flows** | Manual orchestration | Built-in workflow |
+
+### Example: Same Goal, Different Products
+
+```
+Goal: "transact" (book/purchase/reserve)
+
+Product: Flight Booking
+  → form: passenger details
+  → table: flight options
+  → seatmap: seat selection
+  → confirmation: receipt
+
+Product: Restaurant Reservation
+  → calendar: date picker
+  → table: available times
+  → form: party size, preferences
+  → confirmation: booking details
+
+Product: E-commerce
+  → table: cart items
+  → form: shipping/payment
+  → summary: order review
+  → confirmation: order placed
+```
+
+Same goal intent, completely different component composition.
+
+### Hybrid Classification
+
+LLM outputs both levels:
+
+```typescript
+interface IntentClassification {
+  // Level 1: What does the user want to accomplish?
+  goal: {
+    type: "plan" | "analyze" | "transact" | "create" | "review" | "communicate";
+    confidence: number;
+    context: string;  // e.g., "scheduling a meeting"
+  };
+
+  // Level 2: What components should we show?
+  components: {
+    primary: ComponentIntent;
+    secondary: ComponentIntent[];
+    layout: "single" | "split" | "workflow";
+  };
+
+  // Workflow if multi-step
+  workflow?: {
+    steps: WorkflowStep[];
+    currentStep: number;
+  };
+}
+
+// Example output for "Help me book a flight to Denver"
+{
+  goal: {
+    type: "transact",
+    confidence: 0.95,
+    context: "flight booking"
+  },
+  components: {
+    primary: "flight-search",
+    secondary: ["seatmap", "form"],
+    layout: "workflow"
+  },
+  workflow: {
+    steps: [
+      { id: "search", component: "flight-search", status: "active" },
+      { id: "select", component: "flight-list", status: "pending" },
+      { id: "seats", component: "seatmap", status: "pending" },
+      { id: "confirm", component: "confirmation", status: "pending" }
+    ],
+    currentStep: 0
+  }
+}
+```
+
+### Goal-Aware Prompt Engineering
+
+```typescript
+const GOAL_CLASSIFICATION_PROMPT = `
+Classify the user's request into a goal and components.
+
+Goals (pick one):
+- plan: scheduling, organizing, sequencing future actions
+- analyze: understanding data, finding patterns, insights
+- transact: completing an action, booking, purchasing
+- create: producing new content, drafting, composing
+- review: evaluating, comparing options, assessing
+- communicate: sending, sharing, notifying others
+
+For the detected goal:
+1. Identify the primary component needed
+2. List supporting components
+3. Determine if this is a single view or multi-step workflow
+4. If workflow, define the steps in order
+
+Output JSON matching the IntentClassification schema.
+`;
+```
+
 ### The Problem
 
 ```
