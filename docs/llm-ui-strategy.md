@@ -579,6 +579,289 @@ Don't over-classify. These are the SAME intent:
 
 Keep intent taxonomy small and stable. ~10-20 distinct intents max.
 
+## Implementation with Claude Code SDK
+
+When using the Claude Code SDK (or Anthropic API with tool use), define classification as a **tool** that Claude calls to emit UI events.
+
+### Tool-Based Classification
+
+```typescript
+import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic();
+
+// Define the UI emission tool
+const tools: Anthropic.Tool[] = [
+  {
+    name: "emit_ui",
+    description: "Emit a UI event to display a component to the user",
+    input_schema: {
+      type: "object",
+      properties: {
+        goal: {
+          type: "string",
+          enum: ["plan", "analyze", "transact", "create", "review", "communicate"],
+          description: "The user's high-level goal"
+        },
+        component: {
+          type: "string",
+          enum: ["calendar", "chart", "document", "form", "table", "map", "confirmation"],
+          description: "Primary UI component to render"
+        },
+        action: {
+          type: "string",
+          enum: ["show", "update", "close"],
+          description: "Action to perform"
+        },
+        data: {
+          type: "object",
+          description: "Component-specific configuration and data"
+        },
+        workflow: {
+          type: "object",
+          properties: {
+            steps: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  component: { type: "string" },
+                  status: { type: "string", enum: ["pending", "active", "complete"] }
+                }
+              }
+            },
+            currentStep: { type: "number" }
+          },
+          description: "Optional workflow for multi-step interactions"
+        }
+      },
+      required: ["goal", "component", "action", "data"]
+    }
+  }
+];
+```
+
+### Conversation Loop with UI Events
+
+```typescript
+interface UIEvent {
+  goal: string;
+  component: string;
+  action: string;
+  data: unknown;
+  workflow?: { steps: WorkflowStep[]; currentStep: number };
+}
+
+async function chat(userMessage: string): Promise<{ text: string; uiEvents: UIEvent[] }> {
+  const response = await client.messages.create({
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    system: `You are an assistant that helps users accomplish tasks.
+When the user wants to interact with data or complete an action,
+use the emit_ui tool to display appropriate UI components.
+
+Goals:
+- plan: scheduling, organizing, sequencing
+- analyze: understanding data, insights
+- transact: completing actions, booking
+- create: producing content
+- review: evaluating, comparing
+- communicate: sending, sharing`,
+    tools,
+    messages: [{ role: "user", content: userMessage }]
+  });
+
+  const uiEvents: UIEvent[] = [];
+  let textResponse = "";
+
+  for (const block of response.content) {
+    if (block.type === "text") {
+      textResponse += block.text;
+    } else if (block.type === "tool_use" && block.name === "emit_ui") {
+      uiEvents.push(block.input as UIEvent);
+    }
+  }
+
+  return { text: textResponse, uiEvents };
+}
+```
+
+### Streaming UI Events
+
+For progressive rendering, use streaming:
+
+```typescript
+async function* chatStream(userMessage: string): AsyncGenerator<UIEvent | string> {
+  const stream = await client.messages.stream({
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    system: SYSTEM_PROMPT,
+    tools,
+    messages: [{ role: "user", content: userMessage }]
+  });
+
+  for await (const event of stream) {
+    if (event.type === "content_block_delta") {
+      if (event.delta.type === "text_delta") {
+        yield event.delta.text;  // Stream text to chat
+      }
+    } else if (event.type === "content_block_stop") {
+      // Check if completed block was a tool use
+      const block = stream.currentMessage?.content[event.index];
+      if (block?.type === "tool_use" && block.name === "emit_ui") {
+        yield block.input as UIEvent;  // Emit UI event
+      }
+    }
+  }
+}
+
+// React integration
+function ChatWithUI() {
+  const [events, setEvents] = useState<UIEvent[]>([]);
+
+  async function handleMessage(msg: string) {
+    for await (const item of chatStream(msg)) {
+      if (typeof item === "string") {
+        // Append to chat
+      } else {
+        // UI event - render component
+        setEvents(prev => [...prev, item]);
+      }
+    }
+  }
+}
+```
+
+### Handling User Interactions
+
+When user interacts with a UI component, send result back:
+
+```typescript
+async function handleUIInteraction(
+  componentId: string,
+  action: string,
+  data: unknown
+): Promise<void> {
+  // Continue conversation with tool result
+  const response = await client.messages.create({
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    tools,
+    messages: [
+      { role: "user", content: originalMessage },
+      { role: "assistant", content: previousResponse.content },
+      {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: componentId,
+          content: JSON.stringify({ action, data })
+        }]
+      }
+    ]
+  });
+
+  // Process next response (may emit more UI events)
+}
+```
+
+### Complete Flow Example
+
+```typescript
+// User: "Help me schedule a meeting with Alice next week"
+
+// 1. Claude calls emit_ui tool:
+{
+  goal: "plan",
+  component: "calendar",
+  action: "show",
+  data: {
+    view: "week",
+    startDate: "2026-01-12",
+    mode: "select-slot",
+    participants: ["alice@example.com"],
+    duration: 30
+  },
+  workflow: {
+    steps: [
+      { id: "pick-time", component: "calendar", status: "active" },
+      { id: "confirm", component: "confirmation", status: "pending" }
+    ],
+    currentStep: 0
+  }
+}
+
+// 2. React renders Calendar component
+
+// 3. User clicks slot → sends back:
+{
+  action: "slot_selected",
+  data: { start: "2026-01-14T10:00", end: "2026-01-14T10:30" }
+}
+
+// 4. Claude receives, emits next UI event:
+{
+  goal: "plan",
+  component: "confirmation",
+  action: "show",
+  data: {
+    title: "Meeting with Alice",
+    time: "Wednesday, Jan 14 at 10:00 AM",
+    duration: "30 minutes",
+    actions: ["confirm", "edit", "cancel"]
+  },
+  workflow: {
+    steps: [
+      { id: "pick-time", component: "calendar", status: "complete" },
+      { id: "confirm", component: "confirmation", status: "active" }
+    ],
+    currentStep: 1
+  }
+}
+```
+
+### Benefits of Tool-Based Approach
+
+| Aspect | Benefit |
+|--------|---------|
+| **Schema validation** | SDK enforces correct event structure |
+| **Type safety** | TypeScript types from schema |
+| **Streaming** | Events emit as soon as tool call completes |
+| **Agentic loops** | Natural tool_result → next action flow |
+| **Observability** | Tool calls logged, debuggable |
+
+### Multi-Tool Pattern
+
+For complex UIs, define multiple specialized tools:
+
+```typescript
+const tools: Anthropic.Tool[] = [
+  {
+    name: "show_calendar",
+    description: "Display a calendar for scheduling",
+    input_schema: { /* calendar-specific schema */ }
+  },
+  {
+    name: "show_chart",
+    description: "Display a data visualization",
+    input_schema: { /* chart-specific schema */ }
+  },
+  {
+    name: "show_form",
+    description: "Display a form for user input",
+    input_schema: { /* form-specific schema */ }
+  },
+  {
+    name: "start_workflow",
+    description: "Begin a multi-step workflow",
+    input_schema: { /* workflow schema */ }
+  }
+];
+```
+
+Claude naturally picks the right tool based on intent — no explicit classification needed.
+
 ## Summary
 
 - LLMs are good at understanding intent and structuring data
