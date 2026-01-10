@@ -173,6 +173,188 @@ User: "Find me a meeting time with Alice next week"
 
 **Result: 13x fewer tokens**
 
+## Intent Classification Strategies
+
+Handling multiple or ambiguous intents is the hardest part of this architecture.
+
+### The Problem
+
+```
+User: "Show me my calendar and help me draft an email to reschedule the 2pm meeting"
+
+Intents detected:
+  1. calendar:display — show the calendar
+  2. document:edit — draft an email
+  3. calendar:meeting-picker — reschedule (implied)
+```
+
+Which UI do you show? In what order? How do you chain them?
+
+### Strategy 1: Intent Hierarchy (Primary + Secondary)
+
+Structure the LLM's output to declare intent priority:
+
+```typescript
+interface IntentAnalysis {
+  primary: Intent;           // Main user goal
+  secondary: Intent[];       // Supporting actions
+  sequence: "parallel" | "sequential";
+}
+
+// LLM outputs:
+{
+  primary: { type: "document", scenario: "edit", reason: "user wants to draft email" },
+  secondary: [
+    { type: "calendar", scenario: "display", reason: "reference for meeting time" }
+  ],
+  sequence: "parallel"  // Show both side-by-side
+}
+```
+
+**UI Response**: Split view with document editor (primary, larger) + calendar (secondary, sidebar).
+
+### Strategy 2: Decompose into Steps
+
+For sequential intents, create a workflow:
+
+```typescript
+interface Workflow {
+  steps: WorkflowStep[];
+  currentStep: number;
+}
+
+interface WorkflowStep {
+  intent: Intent;
+  requiredInput: string[];   // What this step needs
+  providesOutput: string[];  // What this step produces
+}
+
+// "Help me reschedule the 2pm meeting with Alice"
+{
+  steps: [
+    { intent: "calendar:display", provides: ["meeting_details"] },
+    { intent: "calendar:meeting-picker", requires: ["meeting_details"], provides: ["new_time"] },
+    { intent: "document:edit", requires: ["new_time"], provides: ["email_draft"] }
+  ]
+}
+```
+
+**UI Response**: Step-through wizard, each step's output feeds the next.
+
+### Strategy 3: Confidence Thresholds + Clarification
+
+When intents are ambiguous, ask:
+
+```typescript
+interface IntentWithConfidence {
+  intent: Intent;
+  confidence: number;  // 0-1
+}
+
+// LLM analysis
+{
+  intents: [
+    { intent: "calendar:meeting-picker", confidence: 0.7 },
+    { intent: "calendar:display", confidence: 0.6 }
+  ],
+  needsClarification: true,
+  clarificationPrompt: "Do you want to view your calendar or pick a new meeting time?"
+}
+```
+
+**Rule**: If top intent confidence < 0.8, or gap between top two < 0.2, clarify first.
+
+### Strategy 4: Compound Components
+
+Build components that handle common intent combinations:
+
+```typescript
+const COMPOUND_COMPONENTS = {
+  "calendar+document": MeetingRescheduler,  // Calendar + email draft
+  "chart+table": DataExplorer,              // Visualization + raw data
+  "form+document": FormWithPreview,         // Input + live preview
+};
+
+// Event can request compound view
+{
+  type: "compound",
+  components: ["calendar", "document"],
+  layout: "split-horizontal",
+  data: { calendar: {...}, document: {...} }
+}
+```
+
+### Strategy 5: Context-Aware Defaults
+
+Use conversation history to disambiguate:
+
+```typescript
+interface ConversationContext {
+  recentIntents: Intent[];        // Last 3-5 intents
+  activeComponents: string[];     // Currently visible UIs
+  userPreferences: Preferences;   // Learned patterns
+}
+
+// If user has been working on emails, bias toward document intents
+// If calendar is already open, bias toward calendar actions
+```
+
+### Decision Matrix
+
+| Situation | Strategy | Example |
+|-----------|----------|---------|
+| Single clear intent | Direct emit | "Show my calendar" → calendar:display |
+| Multiple independent intents | Parallel layout | "Show calendar and sales chart" → split view |
+| Sequential dependent intents | Workflow steps | "Find time, then send invite" → step wizard |
+| Ambiguous intent | Clarify first | "Help with the meeting" → ask which meeting |
+| Common combinations | Compound component | "Reschedule meeting" → MeetingRescheduler |
+
+### Implementation: Intent Classifier
+
+```typescript
+interface ClassifiedIntent {
+  intents: IntentWithConfidence[];
+  relationship: "single" | "parallel" | "sequential" | "ambiguous";
+  suggestedLayout: LayoutType;
+  clarificationNeeded: boolean;
+  clarificationPrompt?: string;
+}
+
+// Prompt engineering for the LLM:
+const INTENT_CLASSIFICATION_PROMPT = `
+Analyze the user's request and classify intents.
+
+Available components: calendar, document, chart, form, table, map
+
+For each intent, provide:
+- component: which UI component
+- scenario: interaction mode (display, edit, select, etc.)
+- confidence: 0-1 how certain
+- reason: why you classified this way
+
+If multiple intents:
+- relationship: are they parallel (show together) or sequential (one then another)?
+- dependencies: does one intent need output from another?
+
+If confidence < 0.8 or ambiguous, set clarificationNeeded: true
+`;
+```
+
+### Anti-Pattern: Intent Explosion
+
+Don't over-classify. These are the SAME intent:
+
+```
+❌ "Show calendar" → calendar:display
+❌ "Display my calendar" → calendar:display
+❌ "Let me see the calendar" → calendar:display
+❌ "Open calendar view" → calendar:display
+
+✅ All map to: { type: "calendar", scenario: "display" }
+```
+
+Keep intent taxonomy small and stable. ~10-20 distinct intents max.
+
 ## Summary
 
 - LLMs are good at understanding intent and structuring data
@@ -180,3 +362,4 @@ User: "Find me a meeting time with Alice next week"
 - Play to strengths: LLM selects + configures, components render
 - Streaming events enables progressive, low-latency UX
 - Pre-built components ensure quality, accessibility, consistency
+- Multi-intent requires explicit strategies: hierarchy, decomposition, clarification, or compound components
