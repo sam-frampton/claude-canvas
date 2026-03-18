@@ -127,3 +127,196 @@ Server (Bun.serve)
 **Phase 3 (Month 2):** Real-time video via Gemini Multimodal Live API. "FaceTime with AI dad."
 
 **Phase 4 (Month 3+):** Data flywheel. Store diagnoses, feedback loop, UK-specific patterns.
+
+---
+
+## Deep Dive: Cal.ai Architecture
+
+Cal.ai ($35M ARR in 12 months, team of 12-20) is the clearest comp:
+
+- **Frontend:** Mobile app (likely React Native)
+- **Backend:** Python + Node.js
+- **AI Core:** OpenAI GPT-4o-mini vision API (NOT a proprietary model)
+- **Cost per image:** ~$0.003 (~20K tokens via gpt-4o-mini). At 10 photos/day/user = under $1/month per user
+- **Pipeline:** Photo → GPT-4o-mini identifies food → portion estimation → nutritional DB lookup → response
+- **Portion estimation** is the hardest part — they use plate dimensions + depth sensor data when available
+- **Moat is distribution, not tech.** $770K/month on ads. "You could wire up a vision model API call, wrap it in a React Native shell, and have a working prototype by dinner."
+- **Known weakness:** 33% calorie error observed in testing; identified an apple as tikka masala in one test
+
+### Advanced Food Scanning Pipeline (Research State-of-Art)
+
+```
+Track 1 (Semantics): GPT-4o identifies foods
+Track 2 (Geometry):  DINOv2 estimates monocular depth for volume
+Fusion: Semantic labels + 3D volume → mass → calorie lookup
+```
+
+---
+
+## Deep Dive: Real-Time Video APIs
+
+### Claude Vision — Detailed Costs
+
+- Images tokenised as: `tokens = (width * height) / 750`
+- Typical image (~1,600 tokens) on Sonnet: ~$0.0048/image
+- On Haiku: ~$0.0016/image
+- At 1 frame/sec: $0.29/min (Sonnet) or $0.10/min (Haiku)
+- **No streaming video endpoint** — must send individual frames
+- Best used for selective key-frame analysis, not continuous video
+
+### OpenAI Realtime API — How It Actually Works
+
+- Bidirectional audio + video over **WebRTC or WebSocket** (now GA as `gpt-realtime`)
+- Video: capture frames client-side, downscale to 512-720px, send at **1-4 fps** (not 30fps)
+- First-audio response: **250-500ms** on stable connections
+- Streams partial responses for low perceived latency
+- Cost: $32/MTok audio input, $64/MTok audio output; image/text at standard GPT-4o rates
+- Struggles with small text in video; loses context after ~30 seconds continuous video
+- Best for **short bursts** (30-60s) of camera analysis, not always-on
+
+### Gemini Live API — The Cost Leader
+
+| Model | Image/Video Input | Audio Input | Output |
+|---|---|---|---|
+| Gemini 2.5 Flash | $0.30/MTok | $1.00/MTok | $2.50/MTok |
+| Gemini 2.5 Flash-Lite | $0.10/MTok | $0.30/MTok | $0.40/MTok |
+| Gemini 3 Flash | $0.50/MTok | $1.00/MTok | $3.00/MTok |
+
+- A 1024x1024 image = ~1,290 tokens. At Flash-Lite: **$0.000129/image** (~30x cheaper than Claude Sonnet)
+- WebSocket-based, supports real-time video + audio + tool use
+- Google Home Premium already uses this for live camera ("Is there a car in the driveway?")
+- **Caveat:** Live API re-charges all accumulated context tokens each turn — long sessions get expensive
+- **Risk:** Model versions deprecate fast (Gemini 2.0 Flash shuts down June 2026)
+
+### On-Device Detection Models (2025)
+
+| Model | Accuracy | Speed | Best For |
+|---|---|---|---|
+| RF-DETR | 60+ mAP (best) | Real-time | iOS (no anchors/NMS) |
+| YOLO11 | Excellent | Best speed/accuracy | Cross-platform |
+| MobileNet SSD | Good | Fastest | Older devices |
+
+- Modern phones: 60+ TOPS NPU. INT8 quantized models run 3x faster with ~2% accuracy drop
+- Frameworks: CoreML (iOS), TensorFlow Lite (cross-platform), ONNX Runtime, ExecuTorch
+
+### The Hybrid Architecture (Used by 65% of Enterprise AI Apps)
+
+```
+Camera (30fps)
+  │
+  v
+On-Device ML (detection, classification, motion) — <10ms
+  │
+  ├── High confidence (>0.85)? → Return immediately
+  │
+  └── Low confidence / complex → Send key frame to Cloud API (1-2s)
+```
+
+- Reduces cloud costs by ~50%
+- Maintains 99%+ accuracy
+- Most frames never leave device (privacy)
+- Apple's approach: ~3B param on-device model (2-bit quantized) + server model for complex tasks
+
+---
+
+## Deep Dive: "Shazam for Parts" Implementation
+
+### CLIP Vector Search — Step by Step
+
+```
+Product catalog images → CLIP encoder → 512-dim vectors → Vector DB
+                                                              ↑
+User photo → CLIP encoder → 512-dim vector → k-NN search ────┘
+                                                              ↓
+                                                     Top 5 matches
+```
+
+**CLIP serving options for Bun/TypeScript stack:**
+- Python FastAPI microservice wrapping OpenAI CLIP
+- Replicate API or Hugging Face Inference API (HTTP, no GPU needed)
+- clip-as-a-service (gRPC/HTTP)
+- ONNX Runtime for Web (experimental, large model)
+
+**Vector DB options:**
+
+| Database | Type | Free Tier | Best For |
+|---|---|---|---|
+| Qdrant | Open-source (Rust) | Unlimited self-host | Production, has JS client |
+| Pinecone | Managed SaaS | ~300K embeddings | Easiest setup |
+| FAISS | Library | Free | Embedded in app |
+| ChromaDB | Open-source | Free | Prototyping |
+
+### Fine-Tuning for Plumbing Parts
+
+1. **Zero-shot CLIP** — works today, no training. Start here
+2. **Fine-tune CLIP with LoRA** — use open_clip + 1K-5K labeled images per category. Creates "PlumbingCLIP"
+3. **DINOv2** — self-supervised, excellent transfer learning with limited labeled data
+
+### Barcode Scanning Libraries
+
+| Library | Type | Formats | Notes |
+|---|---|---|---|
+| html5-qrcode | Open-source | 1D + 2D | Best for quick prototyping |
+| Quagga2 | Open-source | 1D only | Actively maintained, issues on iOS |
+| STRICH | Commercial | 1D + 2D | WebAssembly + WebGL, best accuracy |
+| Scandit | Commercial | All | Enterprise-grade, handles damaged barcodes |
+
+### Barcode → Product Databases
+
+| Database | Coverage | Free |
+|---|---|---|
+| UPCitemdb | 690M+ items | Yes |
+| Go-UPC | 1B+ items | Limited |
+| EAN-Search | 1.08B EANs | Limited |
+
+### The Full "Shazam for Parts" Pipeline
+
+```
+Camera
+  ├── Barcode detected? → UPCitemdb lookup → Show product
+  │
+  └── No barcode → Photo captured
+                     │
+                     v
+               CLIP embedding (Replicate API)
+                     │
+                     v
+               Qdrant vector search → Top 5 candidates
+                     │
+                     v
+               Claude Vision (confirm + explain)
+                     │
+                     v
+               "This is a 15mm Hep2O push-fit elbow"
+               + Screwfix link + price
+```
+
+---
+
+## Sources
+
+### Cal.ai / Food Scanning
+- CNBC: How a Teenage CEO Built Cal AI
+- Starter Story: Cal AI to $8M ARR
+- ScienceDaily: AI Food Scanner Research (NYU, 2025)
+- DEV: From Pixels to Calories with GPT-4o & DINOv2
+
+### Real-Time Video APIs
+- Claude Vision API Docs (platform.claude.com)
+- OpenAI Realtime API Docs (platform.openai.com)
+- Gemini Live API (ai.google.dev)
+- Gemini API Pricing
+- webrtcHacks: How OpenAI Does WebRTC
+
+### Visual Search / Part ID
+- Google Cloud Vision API Product Search
+- Ultralytics: Semantic Image Search with CLIP + FAISS
+- Pinecone: CLIP Image Search
+- FashionCLIP for Product Similarity
+- html5-qrcode (GitHub)
+- UPCitemdb API
+
+### On-Device ML
+- Roboflow: Best Mobile Object Detection Models 2025
+- Boolean Inc: Mobile AI Frameworks (ONNX, CoreML, TFLite)
+- F22 Labs: On-Device AI Guide 2026
